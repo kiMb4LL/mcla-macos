@@ -21,6 +21,8 @@ class ExportBoundary(unittest.TestCase):
         self.assertEqual(len(self.check('src/host.cpp',b'int main(){}',True)[0]),1)
     def test_sdk_boilerplate(self):
         self.assertEqual(len(self.check('generated/rexglue.cmake',b'# SDK helper',True)[0]),1)
+    def test_git_line_endings(self):
+        self.assertEqual(self.check('src/header.h',b'hello\r\n',True)[0][0][1],b'hello\n')
     def test_game_guest_code(self):self.check('generated/guest.cpp',b'int guest(){}')
     def test_game_binary(self):self.check('game/default.xex',b'XEX2')
     def test_binary_disguised_as_source(self):self.check('src/host.cpp',b'abc\0xyz')

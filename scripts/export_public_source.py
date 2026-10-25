@@ -36,6 +36,9 @@ def checked_files():
         data=source.read_bytes(); text=data.decode('utf-8')
         if '\0' in text or BAD.search(text):
             raise ValueError(f'binary/private content detected: {name}')
+        # Match the repository's text=auto normalization, so manifest hashes
+        # also verify after a GitHub source archive / fresh checkout.
+        data=data.replace(b'\r\n',b'\n')
         selected.append((name,data,source.stat().st_mode & 0o777))
     return selected,excluded
 
