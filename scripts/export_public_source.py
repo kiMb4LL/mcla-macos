@@ -21,6 +21,8 @@ def checked_files():
     selected = []
     excluded = []
     for name in sorted(filter(None, paths)):
+        if name == 'PUBLIC_SOURCE_MANIFEST.json':
+            continue  # Regenerate the manifest; do not hash it into itself.
         path=Path(name)
         if name.startswith('docs/images/'):
             excluded.append(name); continue

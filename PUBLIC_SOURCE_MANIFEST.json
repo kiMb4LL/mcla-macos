@@ -63,7 +63,7 @@
     "scripts/apply_sdk_patches.py": "3e49a35e550ff300f7461b6f5d70ab1d979ad6a52f1e5c62dc60a67f6246e4b6",
     "scripts/build.ps1": "1c39014c4026bf9640ecc19a414576bc05a7ae577b2907f648d35c3faf1b5d74",
     "scripts/env.ps1": "cb47a391ed5eacb0a4d7d2558622f36d675300346031e336ae6326f7161ac16f",
-    "scripts/export_public_source.py": "c64514538e5a9f74c9b44f5d0bc793e5a12b680a5180e675880823a14f7e97e8",
+    "scripts/export_public_source.py": "9b31f15e05bb996388d224eb279b76b9c017c9401f91d8feceb3b5873366941d",
     "scripts/extract_game.py": "1133856d7a6597951dc796d24096d9bcb42453257d773b1bf5a69320a6e5eaa8",
     "scripts/make_macos.sh": "14f313aa72f8d28cf8e8902f41aedbab7f6cbcbadc8e2b4aa8e9689f0a204cd8",
     "scripts/make_pc.ps1": "b6ba1798c397851c91252a7b0effdd641df2449901ca13b31847c1bd24bceef9",
