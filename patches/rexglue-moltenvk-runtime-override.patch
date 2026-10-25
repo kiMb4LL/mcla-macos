@@ -1,0 +1,23 @@
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -215,7 +215,19 @@
+ 
+         set(MVK_BUILD_SHADER_CONVERTER_TOOL OFF CACHE BOOL "" FORCE)
+         set(MVK_EXCLUDE_SPIRV_TOOLS ON CACHE BOOL "" FORCE)
+-        add_subdirectory(moltenvk)
++        set(REXGLUE_MOLTENVK_LIBRARY "" CACHE FILEPATH
++            "Optional pinned MoltenVK runtime dylib, instead of the SDK source build")
++        if(REXGLUE_MOLTENVK_LIBRARY)
++            if(NOT EXISTS "${REXGLUE_MOLTENVK_LIBRARY}")
++                message(FATAL_ERROR "MoltenVK runtime not found: ${REXGLUE_MOLTENVK_LIBRARY}")
++            endif()
++            add_library(rexglue_moltenvk_runtime SHARED IMPORTED GLOBAL)
++            set_target_properties(rexglue_moltenvk_runtime PROPERTIES
++                IMPORTED_LOCATION "${REXGLUE_MOLTENVK_LIBRARY}")
++            add_library(MoltenVK::MoltenVK ALIAS rexglue_moltenvk_runtime)
++        else()
++            add_subdirectory(moltenvk)
++        endif()
+     endif()
+ endif()
+ 

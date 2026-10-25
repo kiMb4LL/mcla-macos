@@ -1,0 +1,108 @@
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -66,6 +66,9 @@
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+                     "Allow FIFO relaxed present mode");
++
++REXCVAR_DEFINE_BOOL(vulkan_present_blit, false, "UI/Vulkan",
++                    "Diagnostic direct blit to swapchain, bypassing presentation effects and UI; restart required");
+ 
+ namespace rex {
+ namespace ui {
+@@ -1456,6 +1459,22 @@
+   swapchain_create_info.imageExtent = image_extent;
+   swapchain_create_info.imageArrayLayers = 1;
+   swapchain_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  if (REXCVAR_GET(vulkan_present_blit)) {
++    VkFormatProperties source_properties, destination_properties;
++    ifn.vkGetPhysicalDeviceFormatProperties(physical_device, kGuestOutputFormat, &source_properties);
++    ifn.vkGetPhysicalDeviceFormatProperties(physical_device, image_format.format,
++                                           &destination_properties);
++    const VkFormatFeatureFlags source_features =
++        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
++    if (!(surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
++        (source_properties.optimalTilingFeatures & source_features) != source_features ||
++        !(destination_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
++      REXLOG_ERROR("VulkanPresenter: direct blit is unsupported by this surface or image format");
++      return VK_NULL_HANDLE;
++    }
++    swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    REXLOG_INFO("VulkanPresenter: diagnostic direct-blit output enabled (effects and UI bypassed)");
++  }
+   uint32_t swapchain_queue_family_indices[2];
+   if (queue_family_index_graphics_compute != queue_family_index_present) {
+     // Using concurrent sharing mode to avoid an explicit ownership transfer
+@@ -2053,6 +2072,11 @@
+                 swapchain_effect, paint_context_.swapchain_render_pass);
+             if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
+               guest_output_flow.effect_count = 0;
++            } else {
++              // Cache the render-pass format along with the pipeline. Leaving it
++              // undefined destroys and recreates the same pipeline every frame.
++              swapchain_effect_pipeline.swapchain_format =
++                  paint_context_.swapchain_render_pass_format;
+             }
+           }
+         }
+@@ -2366,9 +2390,60 @@
+ 
+   dfn.vkCmdEndRenderPass(draw_command_buffer);
+ 
++  // Diagnostic output path: use the already retained guest image, after all
++  // composition. This deliberately overwrites effects and overlays so a valid
++  // game image can be distinguished from a failing final presentation shader.
++  // No SpeedBreaker code is included; this is a separate Vulkan implementation.
++  if (REXCVAR_GET(vulkan_present_blit) && guest_output_image &&
++      paint_context_.guest_output_image_paint_last_submission == current_paint_submission_index) {
++    VkImageMemoryBarrier barriers[2] = {};
++    for (auto& barrier : barriers) {
++      barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      barrier.subresourceRange = util::InitializeSubresourceRange();
++    }
++    barriers[0].image = guest_output_image->image();
++    barriers[0].oldLayout = kGuestOutputInternalLayout;
++    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barriers[0].srcAccessMask = kGuestOutputInternalAccessMask;
++    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barriers[1].image = paint_context_.swapchain_images[swapchain_image_index];
++    barriers[1].oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    barriers[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    dfn.vkCmdPipelineBarrier(draw_command_buffer,
++                             kGuestOutputInternalStageMask | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
++                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, barriers);
++    VkImageBlit region = {};
++    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    region.srcOffsets[1] = {int32_t(guest_output_image->extent().width),
++                            int32_t(guest_output_image->extent().height), 1};
++    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    region.dstOffsets[1] = {int32_t(paint_context_.swapchain_extent.width),
++                            int32_t(paint_context_.swapchain_extent.height), 1};
++    // Resolve through the existing dispatch API without changing the SDK ABI.
++    auto blit = reinterpret_cast<PFN_vkCmdBlitImage>(
++        vulkan_device_->vulkan_instance()->functions().vkGetDeviceProcAddr(device, "vkCmdBlitImage"));
++    blit(draw_command_buffer, guest_output_image->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++         barriers[1].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
++    for (auto& barrier : barriers) {
++      std::swap(barrier.oldLayout, barrier.newLayout);
++      std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
++    }
++    barriers[1].dstAccessMask = 0;
++    dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             kGuestOutputInternalStageMask | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                             0, 0, nullptr, 0, nullptr, 2, barriers);
++  }
++
+   dfn.vkEndCommandBuffer(draw_command_buffer);
+ 
+   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++  if (REXCVAR_GET(vulkan_present_blit)) {
++    acquire_semaphore_wait_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
++  }
+   VkCommandBuffer command_buffers[2];
+   uint32_t command_buffer_count = 0;
+   // UI setup command buffers must be accessed only if execute_ui_drawers is not

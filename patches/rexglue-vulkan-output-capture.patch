@@ -1,0 +1,144 @@
+diff --git a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -14,7 +14,10 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cmath>
++#include <chrono>
+ #include <cstring>
++#include <filesystem>
++#include <fstream>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -51,6 +54,9 @@
+ 
+ REXCVAR_DEFINE_BOOL(present_render_pass_clear, true, "UI/Presenter",
+                     "Clear render pass during presentation");
++
++REXCVAR_DEFINE_STRING(vulkan_capture_output, "", "UI/Vulkan",
++                      "Diagnostic directory for five guest-output PPM captures (1/5/15/30/60s)");
+ 
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_immediate, true, "UI/Vulkan",
+                     "Allow immediate present mode (no vsync)");
+@@ -741,6 +747,18 @@
+   if (dfn.vkMapMemory(device, buffer_memory, 0, VK_WHOLE_SIZE, 0, &mapping) != VK_SUCCESS) {
+     REXLOG_ERROR("VulkanPresenter: Failed to map the guest output capture memory");
+     dfn.vkFreeMemory(device, buffer_memory, nullptr);
++    return false;
++  }
++
++  // Readback allocations may be host-visible but non-coherent. A fence only
++  // completes GPU execution; invalidate before inspecting the captured pixels.
++  VkMappedMemoryRange readback_range = {};
++  readback_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++  readback_range.memory = buffer_memory;
++  readback_range.size = VK_WHOLE_SIZE;
++  if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &readback_range) != VK_SUCCESS) {
++    dfn.vkFreeMemory(device, buffer_memory, nullptr);
++    REXLOG_ERROR("VulkanPresenter: Failed to invalidate captured guest output memory");
+     return false;
+   }
+ 
+@@ -1653,6 +1671,60 @@
+ }
+ 
+ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
++  // Opt-in diagnostics only. Capture the guest image before window composition
++  // to distinguish a black game render from a broken window/presentation path.
++  const std::string capture_directory = REXCVAR_GET(vulkan_capture_output);
++  if (!capture_directory.empty()) {
++    using Clock = std::chrono::steady_clock;
++    static std::string session_directory;
++    static Clock::time_point session_start;
++    static size_t capture_index = 0;
++    constexpr int deadlines[] = {1, 5, 15, 30, 60};
++    if (session_directory != capture_directory) {
++      session_directory = capture_directory;
++      session_start = Clock::now();
++      capture_index = 0;
++    }
++    const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
++        Clock::now() - session_start).count();
++    if (capture_index < std::size(deadlines) && elapsed >= deadlines[capture_index]) {
++      ++capture_index;
++      RawImage image;
++      if (CaptureGuestOutput(image)) {
++        std::error_code error;
++        std::filesystem::create_directories(capture_directory, error);
++        const auto filename = std::filesystem::path(capture_directory) /
++            ("guest-" + std::to_string(capture_index) + ".ppm");
++        std::ofstream file(filename, std::ios::binary);
++        uint64_t lit_pixels = 0;
++        uint64_t channel_sum = 0;
++        if (!error && file) {
++          file << "P6\n" << image.width << ' ' << image.height << "\n255\n";
++          std::vector<char> row(size_t(image.width) * 3);
++          for (uint32_t y = 0; y < image.height; ++y) {
++            const uint8_t* pixels = image.data.data() + size_t(y) * image.stride;
++            for (uint32_t x = 0; x < image.width; ++x) {
++              const uint8_t* rgb = pixels + size_t(x) * 4;
++              lit_pixels += (rgb[0] > 3 || rgb[1] > 3 || rgb[2] > 3);
++              for (size_t c = 0; c < 3; ++c) {
++                row[size_t(x) * 3 + c] = static_cast<char>(rgb[c]);
++                channel_sum += rgb[c];
++              }
++            }
++            file.write(row.data(), static_cast<std::streamsize>(row.size()));
++          }
++          file.flush();
++          REXLOG_INFO("Vulkan output capture {}: {}x{}, lit_pixels={}, channel_sum={}, written={}",
++                      filename.string(), image.width, image.height, lit_pixels, channel_sum,
++                      file.good());
++        } else {
++          REXLOG_ERROR("Vulkan output capture: cannot write {}", filename.string());
++        }
++      } else {
++        REXLOG_WARN("Vulkan output capture {}: no guest output image available", capture_index);
++      }
++    }
++  }
+ #if REX_PLATFORM_PS5
+   // Nothing can be seen of presentation on the console except the screen, so
+   // the first few paints and then one in every 300 are logged: that it was
+diff --git a/src/graphics/vulkan/shader.cpp b/src/graphics/vulkan/shader.cpp
+--- a/src/graphics/vulkan/shader.cpp
++++ b/src/graphics/vulkan/shader.cpp
+@@ -10,8 +10,14 @@
+  */
+ 
+ #include <cstdint>
++#include <filesystem>
++#include <fstream>
++
++#include <fmt/format.h>
+ 
+ #include <rex/assert.h>
++#include <rex/cvar.h>
++#include <rex/graphics/flags.h>
+ #include <rex/graphics/vulkan/shader.h>
+ #include <rex/logging.h>
+ #include <rex/ui/vulkan/provider.h>
+@@ -33,6 +39,21 @@
+   }
+   if (shader_module_ != VK_NULL_HANDLE) {
+     return shader_module_;
++  }
++  const std::string dump_directory = REXCVAR_GET(dump_shaders);
++  if (!dump_directory.empty()) {
++    std::error_code error;
++    std::filesystem::create_directories(dump_directory, error);
++    const auto path = std::filesystem::path(dump_directory) / fmt::format(
++        "{:016X}.{:016X}.spv", shader().ucode_data_hash(), modification());
++    std::ofstream file(path, std::ios::binary);
++    if (!error && file) {
++      file.write(reinterpret_cast<const char*>(translated_binary().data()),
++                 static_cast<std::streamsize>(translated_binary().size()));
++      if (!file) REXGPU_WARN("Failed to write translated shader {}", path.string());
++    } else {
++      REXGPU_WARN("Failed to open translated shader dump {}", path.string());
++    }
+   }
+   const ui::vulkan::VulkanDevice* const vulkan_device =
+       static_cast<const VulkanShader&>(shader()).vulkan_device_;

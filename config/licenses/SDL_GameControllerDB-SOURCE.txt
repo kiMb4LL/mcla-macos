@@ -1,0 +1,4 @@
+Source: https://github.com/mdqinc/SDL_GameControllerDB
+Commit: ff333823a85ae896e73f4c53670932cf0f728adb
+File: gamecontrollerdb.txt (unmodified)
+License: SDL_GameControllerDB-LICENSE

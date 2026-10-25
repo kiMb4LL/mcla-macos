@@ -1,0 +1,138 @@
+--- a/src/ui/vulkan/vulkan_presenter.cpp
++++ b/src/ui/vulkan/vulkan_presenter.cpp
+@@ -1475,6 +1475,17 @@
+     swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     REXLOG_INFO("VulkanPresenter: diagnostic direct-blit output enabled (effects and UI bypassed)");
+   }
++  if (!REXCVAR_GET(vulkan_capture_output).empty()) {
++    if (!(surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
++        (image_format.format != VK_FORMAT_B8G8R8A8_UNORM &&
++         image_format.format != VK_FORMAT_R8G8B8A8_UNORM &&
++         image_format.format != VK_FORMAT_B8G8R8A8_SRGB &&
++         image_format.format != VK_FORMAT_R8G8B8A8_SRGB)) {
++      REXLOG_ERROR("VulkanPresenter: swapchain capture requires transfer source and an RGBA8/BGRA8 format");
++      return VK_NULL_HANDLE;
++    }
++    swapchain_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  }
+   uint32_t swapchain_queue_family_indices[2];
+   if (queue_family_index_graphics_compute != queue_family_index_present) {
+     // Using concurrent sharing mode to avoid an explicit ownership transfer
+@@ -1692,6 +1703,7 @@
+ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_drawers) {
+   // Opt-in diagnostics only. Capture the guest image before window composition
+   // to distinguish a black game render from a broken window/presentation path.
++  size_t swapchain_capture_index = 0;
+   const std::string capture_directory = REXCVAR_GET(vulkan_capture_output);
+   if (!capture_directory.empty()) {
+     using Clock = std::chrono::steady_clock;
+@@ -1708,6 +1720,7 @@
+         Clock::now() - session_start).count();
+     if (capture_index < std::size(deadlines) && elapsed >= deadlines[capture_index]) {
+       ++capture_index;
++      swapchain_capture_index = capture_index;
+       RawImage image;
+       if (CaptureGuestOutput(image)) {
+         std::error_code error;
+@@ -2438,6 +2451,46 @@
+                              0, 0, nullptr, 0, nullptr, 2, barriers);
+   }
+ 
++  VkBuffer capture_buffer = VK_NULL_HANDLE;
++  VkDeviceMemory capture_memory = VK_NULL_HANDLE;
++  if (swapchain_capture_index && util::CreateDedicatedAllocationBuffer(
++          vulkan_device_, VkDeviceSize(paint_context_.swapchain_extent.width) *
++              paint_context_.swapchain_extent.height * 4,
++          VK_BUFFER_USAGE_TRANSFER_DST_BIT, util::MemoryPurpose::kReadback,
++          capture_buffer, capture_memory)) {
++    VkImageMemoryBarrier barrier = {};
++    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.image = paint_context_.swapchain_images[swapchain_image_index];
++    barrier.subresourceRange = util::InitializeSubresourceRange();
++    dfn.vkCmdPipelineBarrier(draw_command_buffer,
++        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++    VkBufferImageCopy copy = {};
++    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++    copy.imageExtent = {paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height, 1};
++    dfn.vkCmdCopyImageToBuffer(draw_command_buffer, barrier.image,
++        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture_buffer, 1, &copy);
++    std::swap(barrier.oldLayout, barrier.newLayout);
++    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++    barrier.dstAccessMask = 0;
++    dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++    VkBufferMemoryBarrier host = {};
++    host.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    host.srcQueueFamilyIndex = host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    host.buffer = capture_buffer;
++    host.size = VK_WHOLE_SIZE;
++    dfn.vkCmdPipelineBarrier(draw_command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++        VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
++  }
++
+   dfn.vkEndCommandBuffer(draw_command_buffer);
+ 
+   VkPipelineStageFlags acquire_semaphore_wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+@@ -2497,6 +2550,8 @@
+     }
+     if (submit_result != VK_SUCCESS) {
+       REXLOG_ERROR("VulkanPresenter: Failed to submit command buffers");
++      if (capture_buffer) dfn.vkDestroyBuffer(device, capture_buffer, nullptr);
++      if (capture_memory) dfn.vkFreeMemory(device, capture_memory, nullptr);
+       fence_acqusition.SubmissionFailedOrDropped();
+       ui_fence_acquisition.SubmissionFailedOrDropped();
+       if (ui_setup_command_buffer_index != SIZE_MAX) {
+@@ -2513,6 +2568,45 @@
+       // kNotPresented.
+       return PaintResult::kNotPresentedConnectionOutdated;
+     }
++  }
++
++  if (capture_buffer) {
++    // Diagnostic-only synchronous readback, outside the queue lock.
++    if (paint_context_.submission_tracker.AwaitAllSubmissionsCompletion()) {
++      void* data = nullptr;
++      if (dfn.vkMapMemory(device, capture_memory, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS) {
++        VkMappedMemoryRange range = {};
++        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++        range.memory = capture_memory;
++        range.size = VK_WHOLE_SIZE;
++        if (dfn.vkInvalidateMappedMemoryRanges(device, 1, &range) == VK_SUCCESS) {
++          const auto filename = std::filesystem::path(capture_directory) /
++              ("swapchain-" + std::to_string(swapchain_capture_index) + ".ppm");
++          std::ofstream file(filename, std::ios::binary);
++          const auto extent = paint_context_.swapchain_extent;
++          file << "P6\n" << extent.width << ' ' << extent.height << "\n255\n";
++          const bool bgra = paint_context_.swapchain_render_pass_format == VK_FORMAT_B8G8R8A8_UNORM ||
++                            paint_context_.swapchain_render_pass_format == VK_FORMAT_B8G8R8A8_SRGB;
++          const auto* pixels = static_cast<const uint8_t*>(data);
++          std::vector<char> row(size_t(extent.width) * 3);
++          for (uint32_t y = 0; y < extent.height; ++y) {
++            for (uint32_t x = 0; x < extent.width; ++x) {
++              const auto* pixel = pixels + (size_t(y) * extent.width + x) * 4;
++              row[x * 3] = char(pixel[bgra ? 2 : 0]);
++              row[x * 3 + 1] = char(pixel[1]);
++              row[x * 3 + 2] = char(pixel[bgra ? 0 : 2]);
++            }
++            file.write(row.data(), std::streamsize(row.size()));
++          }
++          file.flush();
++          REXLOG_INFO("Vulkan swapchain capture {}: {}x{}, written={}",
++                      filename.string(), extent.width, extent.height, file.good());
++        }
++        dfn.vkUnmapMemory(device, capture_memory);
++      }
++    }
++    dfn.vkDestroyBuffer(device, capture_buffer, nullptr);
++    dfn.vkFreeMemory(device, capture_memory, nullptr);
+   }
+ 
+   VkPresentInfoKHR present_info;

@@ -1,0 +1,7 @@
+MoltenVK 1.4.2 official macOS release (Apache-2.0).
+https://github.com/KhronosGroup/MoltenVK/releases/tag/v1.4.2
+Archive: https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar
+Archive SHA-256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+Universal dylib SHA-256: aef00b13bcc808adf15b85bef9ae67393d92be7ed5dfe41cad16fa809e4a4c5f
+Pinned download and extraction: scripts/prepare_moltenvk.py.
+No dependency on SpeedBreaker or its installed files.
