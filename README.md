@@ -4,7 +4,7 @@ Native Apple Silicon / macOS Metal port of **Midnight Club: Los Angeles Complete
 
 Current milestone: **Beta 8 — 0.8.0, Build 22**. Public releases contain source and build tooling only. Build your private app locally using your own game copy and locally captured shaders; no ready-to-play app or game-derived executable is distributed.
 
-Static recompilation of *Midnight Club: Los Angeles Complete Edition* (Xbox 360, title 545407F8) to native code, for Windows, Linux and jailbroken PS5 consoles.
+Static recompilation of *Midnight Club: Los Angeles Complete Edition* (Xbox 360, title 545407F8) to native code, for MacOS
 
 
 
