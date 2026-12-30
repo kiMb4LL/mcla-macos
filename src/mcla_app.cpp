@@ -43,6 +43,7 @@ void BundleDefault(const char* name, const std::string& value) {
 // it, in the repository a few folders up, and load the Xenos GPU plugin.
 void MclaApp::OnConfigurePaths(rex::PathConfig& paths) {
   const auto resources = BundleResources();
+#ifdef MCLA_NATIVE_METAL
   if (!resources.empty()) {
     std::filesystem::create_directories(paths.user_data_root);
     paths.config_path = paths.user_data_root / MCLAMacSettingsFileName();
@@ -54,6 +55,7 @@ void MclaApp::OnConfigurePaths(rex::PathConfig& paths) {
     BundleDefault("log_file", (logs / "metal-beta.log").string());
     if (paths.game_data_root.empty()) paths.game_data_root = resources / "game";
   }
+#endif
   if (!paths.game_data_root.empty()) {
     return;
   }
@@ -73,6 +75,7 @@ void MclaApp::OnConfigurePaths(rex::PathConfig& paths) {
 
 void MclaApp::OnPreSetup(rex::RuntimeConfig& config) {
   const auto resources = BundleResources();
+#ifdef MCLA_NATIVE_METAL
   if (!resources.empty()) {
     BundleDefault("mcla_gpu_backend", "metal");
     BundleDefault("mcla_metal_native_aspect", MCLAMacNativeDisplayDefault()?"true":"false");
@@ -84,6 +87,7 @@ void MclaApp::OnPreSetup(rex::RuntimeConfig& config) {
     BundleDefault("hid_mappings_file", (resources / "gamecontrollerdb.txt").string());
     REXLOG_INFO("MCLA Metal Beta resources: {}", resources.string());
   }
+#endif
   config.audio_factory = &CreateMclaAudioSystem;
   if (config.gpu_plugin.empty()) {
     config.gpu_plugin = "xenos";
